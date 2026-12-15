@@ -54,7 +54,9 @@ mod ds_input {
     use super::PlayStationInput;
     use serde::{Deserialize, Deserializer, Serializer};
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PlayStationInput, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PlayStationInput, D::Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct SavedInput {
@@ -70,7 +72,10 @@ mod ds_input {
         }))
     }
 
-    pub fn serialize<S: Serializer>(mode: &PlayStationInput, serializer: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(
+        mode: &PlayStationInput,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         serializer.collect_map([("dsInput", mode)])
     }
 }
@@ -113,6 +118,7 @@ pub struct LaunchOptions {
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
     pub ds_haptics: bool,
+    pub ds_haptics_gain_db: i32,
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
@@ -153,6 +159,7 @@ impl Default for LaunchOptions {
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
+            ds_haptics_gain_db: 20,
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
@@ -182,7 +189,8 @@ fn default_language() -> String {
 }
 
 pub const SUPPORTED_LANGUAGES: &[&str] = &[
-    "auto", "ar", "en", "zh-CN", "zh-TW", "es", "pt-BR", "fr", "de", "ru", "it", "pl", "tr", "ja", "ko",
+    "auto", "ar", "en", "zh-CN", "zh-TW", "es", "pt-BR", "fr", "de", "ru", "it", "pl", "tr", "ja",
+    "ko",
 ];
 
 pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
@@ -274,7 +282,7 @@ impl Config {
             None => {
                 crate::platform::ready(base)?;
                 Ok(Self::initial(base))
-            },
+            }
         }
     }
 
@@ -343,6 +351,10 @@ impl Config {
         ensure!(
             options.mip_bias.is_none_or(f32::is_finite),
             "Mip bias must be a finite number"
+        );
+        ensure!(
+            (-24..=24).contains(&options.ds_haptics_gain_db),
+            "DualSense vibration strength must be between -24 and +24 dB"
         );
         ensure!(
             matches!(options.prepare_mode.as_str(), "full" | "balanced" | "fast"),
@@ -505,16 +517,14 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(windows,test))]
+#[cfg(any(windows, test))]
 pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     let is_legacy_name = paths
         .larp_exe
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.eq_ignore_ascii_case("larp.exe"));
-    if is_legacy_name
-        && let Some(parent) = paths.larp_exe.parent()
-    {
+    if is_legacy_name && let Some(parent) = paths.larp_exe.parent() {
         let sibling = parent.join("vodka.exe");
         if sibling.is_file() {
             paths.larp_exe = sibling;
@@ -558,12 +568,17 @@ mod tests {
             (r#"{"launch":{"dsPreferNative":false}}"#, Auto),
             (r#"{"launch":{"dsPreferNative":true}}"#, Native),
             (r#"{"launch":{"dsPreferNative":true,"dsInput":"sdl"}}"#, Sdl),
-            (r#"{"launch":{"dsInput":"auto","dsPreferNative":true}}"#, Auto),
+            (
+                r#"{"launch":{"dsInput":"auto","dsPreferNative":true}}"#,
+                Auto,
+            ),
         ] {
             let config: Config = serde_json::from_str(json).unwrap();
             assert_eq!(config.launch.ds_input, expected);
         }
         let mut config = Config::default();
+        assert!(config.launch.ds_haptics);
+        assert_eq!(config.launch.ds_haptics_gain_db, 20);
         config.launch.ds_triggers = false;
         config.launch.ds_haptics = false;
         config.launch.ds_trigger_strength = "weak".into();
@@ -579,8 +594,20 @@ mod tests {
     }
 
     #[test]
+    fn dualsense_haptics_gain_is_bounded_and_defaults_for_old_configs() {
+        let old: Config = serde_json::from_str(r#"{"launch":{"dsHaptics":true}}"#).unwrap();
+        assert_eq!(old.launch.ds_haptics_gain_db, 20);
+        let mut config = Config::default();
+        config.launch.ds_haptics_gain_db = 25;
+        assert!(config.validate().is_err());
+        config.launch.ds_haptics_gain_db = -24;
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
     fn old_configs_keep_full_preparation_and_modes_round_trip() {
-        let mut config: Config = serde_json::from_str(r#"{"launch": {"lazyPipelines": true}}"#).unwrap();
+        let mut config: Config =
+            serde_json::from_str(r#"{"launch": {"lazyPipelines": true}}"#).unwrap();
         assert_eq!(config.launch.prepare_mode, "full");
         for mode in ["fast", "balanced", "full"] {
             config.launch.prepare_mode = mode.into();
@@ -719,7 +746,10 @@ mod tests {
             None,
             "a file is not a folder"
         );
-        assert_eq!(crate::platform::existing_subdir(install.path(), "missing"), None);
+        assert_eq!(
+            crate::platform::existing_subdir(install.path(), "missing"),
+            None
+        );
         assert_eq!(
             crate::platform::existing_subdir(Path::new(""), "src"),
             None,

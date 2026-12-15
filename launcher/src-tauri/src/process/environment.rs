@@ -94,6 +94,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_RAIN_FIX",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
+    "LARP_HAPTICS_GAIN_DB",
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_LIGHTBAR",
     "LARP_MIP_BIAS",
@@ -408,7 +409,10 @@ pub(super) fn build(
     if launch.subrender_workers == 0 {
         child.env_remove("LARP_SUBRENDER_WORKERS");
     } else {
-        child.env("LARP_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
+        child.env(
+            "LARP_SUBRENDER_WORKERS",
+            launch.subrender_workers.to_string(),
+        );
     }
     child
         .env(
@@ -449,6 +453,12 @@ pub(super) fn build(
     }
     if !launch.ds_haptics {
         child.env("LARP_DS_HAPTICS", "0");
+    }
+    if kind == Kind::Play {
+        child.env(
+            "LARP_HAPTICS_GAIN_DB",
+            launch.ds_haptics_gain_db.to_string(),
+        );
     }
     if matches!(
         launch.ds_trigger_strength.as_str(),

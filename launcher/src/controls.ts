@@ -160,6 +160,15 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'dsHapticsGainDb',
+    label: 'DualSense Vibration Strength',
+    description: 'Adjusts USB vibration output. Default is +20 dB.',
+    control: 'integer',
+    min: -24,
+    max: 24,
+    unit: 'dB',
+  },
+  {
     key: 'ultrawide',
     label: 'Ultrawide',
     description: '',
@@ -483,7 +492,7 @@ export const graphicsTabFields: string[] = [
 ]
 
 /** Controller settings. */
-export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
+export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics', 'dsHapticsGainDb']
 
 /** Screen effects and camera settings. */
 export const postfxFields: string[] = [

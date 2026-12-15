@@ -225,7 +225,13 @@ pub(super) fn timestamp() {
 
 /// A gamepad reading handed out: its device, sequence and timestamp, the
 /// device's newest sequence, and whether it was the current reading.
-pub(super) fn pad_reading(device: usize, sequence: u64, timestamp: u64, newest: u64, current: bool) {
+pub(super) fn pad_reading(
+    device: usize,
+    sequence: u64,
+    timestamp: u64,
+    newest: u64,
+    current: bool,
+) {
     let at = now();
     let frame = frame();
     let me = std::thread::current().id();
@@ -235,7 +241,8 @@ pub(super) fn pad_reading(device: usize, sequence: u64, timestamp: u64, newest: 
     if !current {
         return;
     }
-    s.since_poll.add(at.saturating_sub(POLLED.load(Ordering::Relaxed)));
+    s.since_poll
+        .add(at.saturating_sub(POLLED.load(Ordering::Relaxed)));
     if s.threads.len() < 16 && !s.threads.contains(&me) {
         s.threads.push(me);
     }
@@ -298,15 +305,35 @@ pub(super) fn rumble(wait: Duration) {
 /// A state worth matching across devices: not at rest.
 fn active(p: &PadState) -> bool {
     p.buttons != 0
-        || [p.left_trigger, p.right_trigger, p.left_x, p.left_y, p.right_x, p.right_y]
-            .iter()
-            .any(|v| v.abs() > 0.25)
+        || [
+            p.left_trigger,
+            p.right_trigger,
+            p.left_x,
+            p.left_y,
+            p.right_x,
+            p.right_y,
+        ]
+        .iter()
+        .any(|v| v.abs() > 0.25)
 }
 
 /// The same state, to a few hundredths on each axis.
 fn same(a: &PadState, b: &PadState) -> bool {
-    let axes = |p: &PadState| [p.left_trigger, p.right_trigger, p.left_x, p.left_y, p.right_x, p.right_y];
-    a.buttons == b.buttons && axes(a).iter().zip(axes(b)).all(|(x, y)| (x - y).abs() < 0.03)
+    let axes = |p: &PadState| {
+        [
+            p.left_trigger,
+            p.right_trigger,
+            p.left_x,
+            p.left_y,
+            p.right_x,
+            p.right_y,
+        ]
+    };
+    a.buttons == b.buttons
+        && axes(a)
+            .iter()
+            .zip(axes(b))
+            .all(|(x, y)| (x - y).abs() < 0.03)
 }
 
 /// The poll thread read the host's pads: a slot's state that changed and
@@ -348,11 +375,15 @@ pub(super) fn changed(device: usize, sequence: u64, at: u64) {
     let frame = frame();
     let mut s = stats();
     s.made[device] += 1;
-    let mut unread = s.followed.iter().filter(|c| c.device == device && c.picked.is_none());
+    let mut unread = s
+        .followed
+        .iter()
+        .filter(|c| c.device == device && c.picked.is_none());
     if unread.clone().count() >= UNREAD
         && let Some(oldest) = unread.next().map(|c| c.sequence)
     {
-        s.followed.retain(|c| !(c.device == device && c.sequence == oldest));
+        s.followed
+            .retain(|c| !(c.device == device && c.sequence == oldest));
         s.dropped[device] += 1;
     }
     s.followed.push_back(Change {
@@ -393,10 +424,14 @@ pub(super) fn presented() {
 
 /// The report's line (`larp_gpu::on_every_report`).
 pub(super) fn report() {
-    let packets: Vec<u64> =
-        super::HOST_PACKETS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
-    let steps: Vec<u64> =
-        super::HOST_PACKET_STEPS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+    let packets: Vec<u64> = super::HOST_PACKETS
+        .iter()
+        .map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed))
+        .collect();
+    let steps: Vec<u64> = super::HOST_PACKET_STEPS
+        .iter()
+        .map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed))
+        .collect();
     tracing::debug!(
         "host pads since the last line: packet number changes per slot {packets:?}, its rise per slot {steps:?} \
          (a rise above the changes: several changes of the host's state between two polls); a host pad used since \
@@ -444,9 +479,16 @@ pub(super) fn report() {
     let threads = std::mem::take(&mut s.threads).len();
     let mut made = Vec::new();
     for i in 0..PAD_DEVICES {
-        let (n, dropped) = (std::mem::take(&mut s.made[i]), std::mem::take(&mut s.dropped[i]));
+        let (n, dropped) = (
+            std::mem::take(&mut s.made[i]),
+            std::mem::take(&mut s.dropped[i]),
+        );
         if n != 0 || dropped != 0 {
-            let unread = s.followed.iter().filter(|c| c.device == i && c.picked.is_none()).count();
+            let unread = s
+                .followed
+                .iter()
+                .filter(|c| c.device == i && c.picked.is_none())
+                .count();
             made.push(format!(
                 "device {i} {n} ({unread} not read by the title yet, {dropped} no longer followed)"
             ));
@@ -457,7 +499,10 @@ pub(super) fn report() {
         for (early, t) in row.iter_mut().enumerate() {
             let n = t.count;
             if n != 0 {
-                trails.push(format!("host slot {late} after host slot {early} {} ms ({n})", t.ms()));
+                trails.push(format!(
+                    "host slot {late} after host slot {early} {} ms ({n})",
+                    t.ms()
+                ));
             }
         }
     }
@@ -485,8 +530,16 @@ pub(super) fn report() {
         std::mem::take(&mut s.rumbles) as f64 / frames as f64,
         s.set_state.ms(),
         s.rumble_wait.ms(),
-        if made.is_empty() { "none".into() } else { made.join(", ") },
-        if trails.is_empty() { "none".into() } else { trails.join(", ") },
+        if made.is_empty() {
+            "none".into()
+        } else {
+            made.join(", ")
+        },
+        if trails.is_empty() {
+            "none".into()
+        } else {
+            trails.join(", ")
+        },
         s.to_pickup.ms(),
         s.to_pickup_frames.plain(),
         s.to_present.ms(),

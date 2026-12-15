@@ -652,6 +652,10 @@ fn optional_overrides_preserve_auto_and_route_playstation_independently_of_effec
                 Some("weak".into())
             );
             assert_eq!(launch_env(&child, "LARP_DS_LIGHTBAR"), Some("amber".into()));
+            assert_eq!(
+                launch_env(&child, "LARP_HAPTICS_GAIN_DB"),
+                Some("20".into())
+            );
             for key in ["LARP_DS_TRIGGERS", "LARP_DS_HAPTICS"] {
                 assert_eq!(launch_env(&child, key), (!enabled).then(|| "0".into()));
             }

@@ -222,9 +222,6 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) {
     return { disabled: true, offHint: t('Pinned in Settings → Game & Launcher') }
   }
-  if (state.config.launch.dsInput === 'sdl' && ['dsTriggers', 'dsTriggerStrength', 'dsLightbar'].includes(key)) {
-    return { disabled: true }
-  }
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
@@ -510,7 +507,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     desc = t('Other controllers pause while a PlayStation controller is connected.')
   }
   if (field.key === 'dsInput' && val === 'sdl') {
-    desc = t('SDL requires SDL3.dll. Trigger and light bar settings are saved for Auto or Native. USB haptics remain available.')
+    desc = t('SDL requires SDL3.dll. Adaptive triggers and the light bar work through SDL. USB haptics remain available.')
     // Runtime checks cover the executable folder only. A custom LARP_SDL_PATH
     // can still work, and a missing license alone does not prevent SDL loading.
     const sdl = state.runtimesChecked && state.packages.find(pkg => pkg.id === 'sdl')

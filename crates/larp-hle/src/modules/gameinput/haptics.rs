@@ -29,10 +29,10 @@
 //! logs the group's state once and the levels and frame counts every few
 //! seconds.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod cadence;
@@ -59,6 +59,10 @@ const GROUP_BUFFERS: usize = 0x670;
 const GROUP_CHANNELS: usize = 0x7d0;
 const GROUP_OUTPUT: usize = 0x7b0;
 const GROUP_SENDS: usize = 0x7cc;
+/// The Xbox mixer's branch that suppresses the PS5 haptic layers.
+const PS5_LAYERS_GATE: usize = 0x43_b9e0;
+const PS5_LAYERS_GATE_BYTES: [u8; 2] = [0x75, 0x06];
+const PS5_LAYERS_GATE_PATCH: [u8; 2] = [0xeb, 0x06];
 
 /// Samples per channel in a mixer frame.
 const FRAME: usize = 256;
@@ -68,7 +72,11 @@ const RATE: u32 = 48_000;
 const RING: usize = 4096;
 /// Most frames kept waiting for the player (~43 ms).
 const BACKLOG: usize = 2048;
-const DEFAULT_GAIN_DB: f32 = 8.0;
+const DEFAULT_GAIN_DB: f32 = 20.0;
+const RUMBLE_LOW_HZ: f32 = 70.0;
+const RUMBLE_HIGH_HZ: f32 = 160.0;
+const RUMBLE_FULL: f32 = 0.8;
+const RUMBLE_GLIDE_S: f32 = 0.010;
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
@@ -79,6 +87,15 @@ static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
+static PLAYING: AtomicBool = AtomicBool::new(false);
+/// HID is suppressed only after an audio buffer with synthesized rumble has
+/// actually been submitted. This keeps HID as a fallback during endpoint
+/// startup or if the audio stream cannot accept output.
+static MOTOR_AUDIO_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RUMBLE: AtomicU32 = AtomicU32::new(0);
+static PS5_LAYERS_AT: AtomicUsize = AtomicUsize::new(0);
+static PS5_LAYERS_PATCHED: AtomicBool = AtomicBool::new(false);
+static PS5_LAYERS_LOCK: Mutex<()> = Mutex::new(());
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
 
@@ -199,13 +216,145 @@ fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) 
     }
 }
 
+/// Whether the controller's USB audio endpoint currently owns its rumble.
+pub(super) fn usb_rumble_active() -> bool {
+    ACTIVE.load(Ordering::Acquire)
+        && PLAYING.load(Ordering::Acquire)
+        && !LIVE_DISABLED.load(Ordering::Acquire)
+        && !STOPPING.load(Ordering::Acquire)
+}
+
+pub(super) fn usb_motor_audio_active() -> bool {
+    usb_rumble_active() && MOTOR_AUDIO_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Applies the USB DualSense routing rule from the PS5 runtime. While the
+/// controller audio endpoint is live, its motors are driven through audio
+/// channels 3 and 4 and the duplicate HID motor request is suppressed.
+pub(super) fn route_usb_rumble(usb_dualsense: bool, motors: (u16, u16)) -> (u16, u16) {
+    if !usb_dualsense {
+        return motors;
+    }
+    let routed = usb_rumble_route(
+        usb_rumble_active(),
+        MOTOR_AUDIO_ACTIVE.load(Ordering::Acquire),
+        motors,
+    );
+    RUMBLE.store(routed.0, Ordering::Relaxed);
+    routed.1
+}
+
+fn usb_rumble_route(active: bool, audio_has_rumble: bool, motors: (u16, u16)) -> (u32, (u16, u16)) {
+    let packed = if active {
+        u32::from(motors.0) << 16 | u32::from(motors.1)
+    } else {
+        0
+    };
+    (
+        packed,
+        if active && audio_has_rumble {
+            (0, 0)
+        } else {
+            motors
+        },
+    )
+}
+
+fn wanted_rumble() -> (u16, u16) {
+    let packed = RUMBLE.load(Ordering::Relaxed);
+    ((packed >> 16) as u16, packed as u16)
+}
+
+/// Synthesizes the title's heavy and light motors as the PS5 plays them on
+/// the DualSense actuators, preserving phase and gliding level between buffers.
+#[derive(Default)]
+struct RumbleSynth {
+    phase: [f32; 2],
+    level: [f32; 2],
+}
+
+impl RumbleSynth {
+    fn sounding(&self, motors: (u16, u16)) -> bool {
+        motors != (0, 0) || self.level.iter().any(|&level| level > 1e-4)
+    }
+
+    fn add(&mut self, motors: (u16, u16), channels: usize, out: &mut [f32]) {
+        if channels < 4 {
+            return;
+        }
+        let target = [motors.0, motors.1].map(|motor| RUMBLE_FULL * f32::from(motor) / 65535.0);
+        let glide = 1.0 - (-1.0 / (RUMBLE_GLIDE_S * RATE as f32)).exp();
+        let step = [RUMBLE_LOW_HZ, RUMBLE_HIGH_HZ].map(|hz| hz / RATE as f32);
+        for frame in out.chunks_exact_mut(channels) {
+            for index in 0..2 {
+                self.level[index] += (target[index] - self.level[index]) * glide;
+                if self.level[index] > 1e-6 {
+                    let wave =
+                        (self.phase[index] * std::f32::consts::TAU).sin() * self.level[index];
+                    frame[2 + index] = (frame[2 + index] + wave).clamp(-1.0, 1.0);
+                }
+                self.phase[index] = (self.phase[index] + step[index]).fract();
+            }
+        }
+    }
+}
+
+/// Toggles the PS5-only haptic layers while USB DualSense haptics are actually
+/// playing. Restore the Xbox branch when disabled or when the player stops.
+#[cfg(windows)]
+fn sync_ps5_layers() {
+    let at = PS5_LAYERS_AT.load(Ordering::Acquire);
+    if at == 0 {
+        return;
+    }
+    let want = usb_rumble_active();
+    if PS5_LAYERS_PATCHED.load(Ordering::Acquire) == want {
+        return;
+    }
+    let _guard = PS5_LAYERS_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if PS5_LAYERS_PATCHED.load(Ordering::Relaxed) == want {
+        return;
+    }
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    let bytes = if want {
+        PS5_LAYERS_GATE_PATCH
+    } else {
+        PS5_LAYERS_GATE_BYTES
+    };
+    let mut old = 0;
+    // SAFETY: the checked two-byte gate lies in the mapped title image.
+    unsafe {
+        if VirtualProtect(
+            at as *const _,
+            bytes.len(),
+            PAGE_EXECUTE_READWRITE,
+            &mut old,
+        ) == 0
+        {
+            tracing::warn!("haptics: could not update the PS5 haptic-layer gate");
+            return;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+        VirtualProtect(at as *const _, bytes.len(), old, &mut old);
+    }
+    PS5_LAYERS_PATCHED.store(want, Ordering::Release);
+    tracing::info!(
+        on = want,
+        "haptics: PS5 haptic layers {}",
+        if want { "enabled" } else { "disabled" }
+    );
+}
+
 /// The actuator gain's range in dB, for the variable and the F10 row alike.
 const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
 
 /// The linear actuator gain for `db`, clamped to [`GAIN_DB_RANGE`]; `None`
 /// for NaN or an infinity.
 fn linear_gain(db: f32) -> Option<f32> {
-    db.is_finite().then(|| 10f32.powf(db.clamp(*GAIN_DB_RANGE.start(), *GAIN_DB_RANGE.end()) / 20.0))
+    db.is_finite()
+        .then(|| 10f32.powf(db.clamp(*GAIN_DB_RANGE.start(), *GAIN_DB_RANGE.end()) / 20.0))
 }
 
 /// The start gain from `LARP_HAPTICS_GAIN_DB`'s text: [`DEFAULT_GAIN_DB`]
@@ -213,11 +362,14 @@ fn linear_gain(db: f32) -> Option<f32> {
 /// value such as `40` cannot turn every effect into a clipped full-strength
 /// buzz.
 fn gain_from_text(text: Option<&str>) -> f32 {
-    let db = text.and_then(|v| v.trim().parse::<f32>().ok()).filter(|db| db.is_finite());
+    let db = text
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|db| db.is_finite());
     if let Some(db) = db.filter(|db| !GAIN_DB_RANGE.contains(db)) {
         tracing::warn!(db, "LARP_HAPTICS_GAIN_DB is outside -24..+24 dB; clamped");
     }
-    db.and_then(linear_gain).unwrap_or_else(|| 10f32.powf(DEFAULT_GAIN_DB / 20.0))
+    db.and_then(linear_gain)
+        .unwrap_or_else(|| 10f32.powf(DEFAULT_GAIN_DB / 20.0))
 }
 
 fn gain_from_env() -> f32 {
@@ -263,7 +415,9 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
     }
     let original = TRAMPOLINE.load(Ordering::Relaxed);
     // SAFETY: our trampoline executes the displaced prologue and jumps back.
-    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group) }
+    unsafe {
+        std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group)
+    }
 }
 
 /// Copies the group's frame into the ring.
@@ -523,7 +677,10 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         }
         None => {}
     }
-    LOG.store(super::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
+    LOG.store(
+        super::playstation::env_flag("LARP_HAPTICS_LOG"),
+        Ordering::Relaxed,
+    );
     if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
         #[cfg(feature = "diagnostics")]
         cadence::on_hook(Err("mixer output step outside the main image"));
@@ -595,6 +752,20 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
+    if PS5_LAYERS_GATE + PS5_LAYERS_GATE_BYTES.len() <= size
+        // SAFETY: the two-byte gate is inside the mapped image.
+        && unsafe {
+            std::slice::from_raw_parts(
+                (base + PS5_LAYERS_GATE) as *const u8,
+                PS5_LAYERS_GATE_BYTES.len(),
+            )
+        } == PS5_LAYERS_GATE_BYTES
+    {
+        PS5_LAYERS_AT.store(base + PS5_LAYERS_GATE, Ordering::Release);
+        tracing::info!("haptics: PS5 vehicle, surface and weapon layers enabled with USB haptics");
+    } else {
+        tracing::warn!("haptics: PS5 haptic layers not enabled (unexpected title code)");
+    }
     HOOKED.store(true, Ordering::Release);
     #[cfg(feature = "diagnostics")]
     cadence::on_hook(Ok(()));
@@ -611,7 +782,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 #[cfg(windows)]
 mod player {
     use super::super::Feedback;
-    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
+    use super::{BACKLOG, GAIN, LOG, RATE, RumbleSynth, STOPPING, interleave, lock};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -689,7 +860,10 @@ mod player {
     /// Picks the first matching DualSense candidate whose probed channel count
     /// is 4, skipping non-DualSense endpoints and any candidate whose probe
     /// fails (e.g. a stale or asleep Bluetooth "Wireless Controller" endpoint).
-    pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String)>
+    pub(super) fn select_endpoint<D, E, I, F>(
+        candidates: I,
+        mut probe_channels: F,
+    ) -> Option<(D, String)>
     where
         I: IntoIterator<Item = (D, String)>,
         F: FnMut(&D, &str) -> Result<u16, E>,
@@ -702,7 +876,11 @@ mod player {
             match probe_channels(&device, &name) {
                 Ok(4) => return Some((device, name)),
                 Ok(channels) => {
-                    tracing::debug!(name, channels, "haptics: skipping non-4-channel controller endpoint");
+                    tracing::debug!(
+                        name,
+                        channels,
+                        "haptics: skipping non-4-channel controller endpoint"
+                    );
                 }
                 Err(error) => {
                     tracing::debug!(name, %error, "haptics: skipping unavailable controller endpoint");
@@ -761,7 +939,10 @@ mod player {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
             if format.is_null() {
-                tracing::warn!(name, "haptics: controller returned null mix format; retrying");
+                tracing::warn!(
+                    name,
+                    "haptics: controller returned null mix format; retrying"
+                );
                 return Ok(());
             }
             let f = *format;
@@ -798,6 +979,17 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
+            struct Playing;
+            impl Drop for Playing {
+                fn drop(&mut self) {
+                    super::PLAYING.store(false, Ordering::Release);
+                    super::MOTOR_AUDIO_ACTIVE.store(false, Ordering::Release);
+                    super::sync_ps5_layers();
+                }
+            }
+            super::PLAYING.store(true, Ordering::Release);
+            super::sync_ps5_layers();
+            let _playing = Playing;
             let mut applied = Feedback::default();
             tracing::info!(
                 name,
@@ -810,6 +1002,7 @@ mod player {
             let target = TARGET_FRAMES.min(size);
             let mut frames = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
+            let mut rumble = RumbleSynth::default();
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
             while !STOPPING.load(Ordering::Acquire) {
@@ -831,8 +1024,13 @@ mod player {
                     applied = now;
                 }
                 if !applied.enabled() {
+                    super::PLAYING.store(false, Ordering::Release);
+                    super::MOTOR_AUDIO_ACTIVE.store(false, Ordering::Release);
+                    super::sync_ps5_layers();
                     continue;
                 }
+                super::PLAYING.store(true, Ordering::Release);
+                super::sync_ps5_layers();
                 let padding = client.GetCurrentPadding()?;
                 if padding >= target {
                     continue;
@@ -853,13 +1051,27 @@ mod player {
                     }
                     (got, stats)
                 };
-                // Nothing to play: let the endpoint run dry (it plays silence)
-                // rather than add latency ahead of the next haptic sound.
-                if got > 0 && applied.allows() {
-                    let data = render.GetBuffer(got as u32)?;
+                // The PS5 title's ordinary motor request is synthesized on
+                // the actuators too. Keep the stream fed during a request and
+                // its short release tail, even when the haptics ring is empty.
+                let allow_audio = applied.allows();
+                let haptics_frames = if allow_audio { got } else { 0 };
+                let motors = if allow_audio {
+                    super::wanted_rumble()
+                } else {
+                    (0, 0)
+                };
+                let playing_frames = if rumble.sounding(motors) {
+                    want
+                } else {
+                    haptics_frames
+                };
+                if playing_frames > 0 {
+                    let data = render.GetBuffer(playing_frames as u32)?;
                     let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
-                    let out = &mut mixed[..got * channels];
-                    interleave(&frames[..got], gain, channels, out);
+                    let out = &mut mixed[..playing_frames * channels];
+                    interleave(&frames[..haptics_frames], gain, channels, out);
+                    rumble.add(motors, channels, out);
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {
@@ -868,10 +1080,14 @@ mod player {
                             *d = (s * 32767.0) as i16;
                         }
                     }
-                    render.ReleaseBuffer(got as u32, 0)?;
-                    played += got as u64;
-                } else if padding == 0 {
-                    starved += 1;
+                    render.ReleaseBuffer(playing_frames as u32, 0)?;
+                    super::MOTOR_AUDIO_ACTIVE.store(rumble.sounding(motors), Ordering::Release);
+                    played += playing_frames as u64;
+                } else {
+                    super::MOTOR_AUDIO_ACTIVE.store(false, Ordering::Release);
+                    if padding == 0 {
+                        starved += 1;
+                    }
                 }
                 if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
                     let secs = logged.elapsed().as_secs_f32();
@@ -924,7 +1140,11 @@ mod tests {
         const CHILD: &str = "LARP_TEST_CONTROLLER_FEEDBACK";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
                 .env(CHILD, "1")
                 .env("LARP_DS_TRIGGERS", "1")
                 .output()
@@ -1107,7 +1327,10 @@ mod tests {
         assert_eq!(parse_haptics_setting(Some("FALSE")), HapticsSetting::Off);
         assert_eq!(parse_haptics_setting(Some("1")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some("1 ")), HapticsSetting::ForceOn);
-        assert_eq!(parse_haptics_setting(Some(" true ")), HapticsSetting::ForceOn);
+        assert_eq!(
+            parse_haptics_setting(Some(" true ")),
+            HapticsSetting::ForceOn
+        );
     }
 
     #[test]
@@ -1138,5 +1361,34 @@ mod tests {
         for junk in [None, Some(""), Some("x"), Some("NaN"), Some("inf")] {
             assert!(close(gain_from_text(junk), db(DEFAULT_GAIN_DB)), "{junk:?}");
         }
+    }
+
+    #[test]
+    fn usb_rumble_uses_audio_when_live_and_hid_as_fallback() {
+        let motors = (0x9876, 0xabcd);
+        assert_eq!(usb_rumble_route(false, false, motors), (0, motors));
+        assert_eq!(usb_rumble_route(true, false, motors), (0x9876_abcd, motors));
+        assert_eq!(usb_rumble_route(true, true, motors), (0x9876_abcd, (0, 0)));
+        assert_eq!(usb_rumble_route(true, true, (0, 0)), (0, (0, 0)));
+    }
+
+    #[test]
+    fn rumble_synth_adds_heavy_and_light_motors_to_separate_actuators() {
+        let mut synth = RumbleSynth::default();
+        let mut out = vec![0.0; RATE as usize / 10 * 4];
+        synth.add((u16::MAX, u16::MAX), 4, &mut out);
+        let left = out
+            .chunks_exact(4)
+            .map(|frame| frame[2].abs())
+            .fold(0.0, f32::max);
+        let right = out
+            .chunks_exact(4)
+            .map(|frame| frame[3].abs())
+            .fold(0.0, f32::max);
+        assert!(left > 0.5 && right > 0.5);
+        assert!(
+            out.chunks_exact(4)
+                .all(|frame| frame[0] == 0.0 && frame[1] == 0.0)
+        );
     }
 }

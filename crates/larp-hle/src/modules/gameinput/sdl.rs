@@ -25,8 +25,9 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -36,7 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, Motors, PADS, Packets, PadState,
-    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock, playstation,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -54,7 +55,22 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 /// A trigger at least this far down (of 32767) counts as down in the edge
 /// lines: half way, as XInput's 128 of 255.
 const TRIGGER_DOWN: i16 = 16384;
+const SDL_GAMEPAD_TYPE_PS5: c_int = 6;
+const RELEASE_WAIT: Duration = Duration::from_millis(250);
+static RUNNING: AtomicBool = AtomicBool::new(false);
+static RELEASED: Mutex<bool> = Mutex::new(false);
+static RELEASED_NOW: Condvar = Condvar::new();
 
+pub(super) fn release() -> bool {
+    if !RUNNING.load(Ordering::Acquire) {
+        return false;
+    }
+    let done = RELEASED.lock().unwrap_or_else(PoisonError::into_inner);
+    let (done, _) = RELEASED_NOW
+        .wait_timeout_while(done, RELEASE_WAIT, |done| !*done)
+        .unwrap_or_else(PoisonError::into_inner);
+    *done
+}
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
@@ -167,9 +183,11 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
 }
 
 impl Api {
@@ -348,7 +366,9 @@ fn sdl() -> Result<(Api, String), String> {
             for (name, value) in PS_TO_HID_HINTS {
                 (api.set_hint)(name.as_ptr(), value.as_ptr());
             }
-            tracing::info!("host pads: PlayStation pads left to the HID reader (adaptive triggers, light bar, rumble). LARP_DS_SDL=1 selects SDL in Auto or Both mode only");
+            tracing::info!(
+                "host pads: PlayStation pads left to the HID reader (adaptive triggers, light bar, rumble). LARP_DS_SDL=1 selects SDL in Auto or Both mode only"
+            );
         }
         if !(api.init)(SDL_INIT_GAMEPAD) {
             let why = api.error();
@@ -377,8 +397,22 @@ struct Pad {
     gamepad: Gamepad,
     name: String,
     raw: Raw,
+    kind: c_int,
     /// The speeds being held, and when they were last sent.
     rumble: Option<(Motors, Instant)>,
+    sent_triggers: playstation::Triggers,
+    sent_lightbar: Option<[u8; 3]>,
+    released: bool,
+}
+
+impl Pad {
+    fn is_playstation(&self) -> bool {
+        is_playstation_name(&self.name)
+    }
+
+    fn is_dualsense(&self) -> bool {
+        self.kind == SDL_GAMEPAD_TYPE_PS5
+    }
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -451,6 +485,9 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    effects_enabled: bool,
+    effect_refused: bool,
+    playstation_open: Option<bool>,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -470,6 +507,9 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        effects_enabled: playstation::hooks_enabled(),
+        effect_refused: false,
+        playstation_open: None,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -477,6 +517,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         thread.stop();
         return;
     }
+    RUNNING.store(true, Ordering::Release);
     loop {
         std::thread::sleep(TICK);
         thread.tick();
@@ -491,6 +532,7 @@ impl Thread<'_> {
         self.plug();
         self.read();
         self.rumble();
+        self.effects();
     }
 
     /// Closes the pads that went, opens those that came.
@@ -536,12 +578,20 @@ impl Thread<'_> {
             let is_playstation = is_playstation_name(&name);
             tracing::info!(slot, is_playstation, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
+            let kind = unsafe { (self.api.get_gamepad_type)(gamepad) };
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
                 raw,
+                kind,
                 rumble: None,
+                sent_triggers: playstation::Triggers {
+                    left: [0xFF; 11],
+                    right: [0xFF; 11],
+                },
+                sent_lightbar: None,
+                released: false,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -624,6 +674,74 @@ impl Thread<'_> {
         }
     }
 
+    /// Sends the title's adaptive trigger and light bar effects through SDL
+    /// for DualSense pads, and publishes SDL PlayStation connection state so
+    /// PS5 vehicle and rumble patches activate with this input backend.
+    fn effects(&mut self) {
+        let releasing = playstation::releasing();
+        if !releasing {
+            let open = self.pads.iter().flatten().any(Pad::is_playstation);
+            if self.playstation_open != Some(open) {
+                self.playstation_open = Some(open);
+                playstation::set_sdl_connected(open);
+            }
+        }
+        if self.effects_enabled {
+            let (triggers, lightbar) = if releasing {
+                (playstation::Triggers::default(), None)
+            } else {
+                (playstation::triggers(), playstation::lightbar())
+            };
+            for slot in 0..PADS {
+                let Some(pad) = self.pads[slot].as_mut().filter(|pad| pad.is_dualsense()) else {
+                    continue;
+                };
+                let effect = if releasing {
+                    if pad.released {
+                        continue;
+                    }
+                    pad.released = true;
+                    playstation::sdl_release_effect(pad.sent_lightbar.is_some())
+                } else {
+                    let lightbar_changed = lightbar.is_some() && lightbar != pad.sent_lightbar;
+                    if triggers == pad.sent_triggers && !lightbar_changed {
+                        continue;
+                    }
+                    let outgoing =
+                        playstation::resolve_trigger_transition(pad.sent_triggers, triggers);
+                    pad.sent_triggers = triggers;
+                    pad.sent_lightbar = lightbar;
+                    playstation::sdl_effect(outgoing, lightbar)
+                };
+                if effect[..2] == [0, 0] {
+                    continue;
+                }
+                let sent = unsafe {
+                    (self.api.send_gamepad_effect)(
+                        pad.gamepad,
+                        effect.as_ptr().cast(),
+                        effect.len() as c_int,
+                    )
+                };
+                if !sent && !self.effect_refused {
+                    self.effect_refused = true;
+                    tracing::warn!(
+                        slot,
+                        "host pads: SDL refused a DualSense effect, triggers and light bar may not respond: {}",
+                        self.api.error()
+                    );
+                }
+            }
+        }
+        if releasing {
+            let mut done = RELEASED.lock().unwrap_or_else(PoisonError::into_inner);
+            if !*done {
+                *done = true;
+                RELEASED_NOW.notify_all();
+            }
+        }
+    }
+
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
@@ -688,6 +806,37 @@ mod tests {
     fn unmapped_sdl_buttons_do_not_leak_bits() {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
-        assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+        assert_eq!(
+            buttons_from(|b| b == 0 || b == 6 || b == 20),
+            A | MENU | VIEW
+        );
+    }
+
+    #[test]
+    fn dualsense_effect_carries_both_trigger_payloads_and_lightbar() {
+        let right = [0x21, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let left = [0x26, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+        let effect = playstation::sdl_effect(
+            playstation::Triggers { left, right },
+            Some([0x12, 0x34, 0x56]),
+        );
+        assert_eq!(effect.len(), 47);
+        assert_eq!(effect[0] & 0x0c, 0x0c);
+        assert_eq!(&effect[10..21], &right);
+        assert_eq!(&effect[21..32], &left);
+        assert_eq!(effect[1] & 0x14, 0x14);
+        assert_eq!(effect[1] & 0x40, 0x40);
+        assert_eq!(effect[36], 0);
+        assert_eq!(effect[38], 0x02);
+        assert_eq!(effect[41], 0x02);
+        assert_eq!(&effect[44..47], &[0x12, 0x34, 0x56]);
+    }
+
+    #[test]
+    fn dualsense_release_effect_releases_both_triggers() {
+        let effect = playstation::sdl_release_effect(true);
+        assert_eq!(&effect[10..21], &playstation::effect_off());
+        assert_eq!(&effect[21..32], &playstation::effect_off());
+        assert_eq!(&effect[44..47], &[0, 0, 0x40]);
     }
 }
