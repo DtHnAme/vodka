@@ -169,6 +169,33 @@ export const launchFields: LaunchFieldMeta[] = [
     unit: 'dB',
   },
   {
+    key: 'dsHapticsBand',
+    label: 'DualSense Haptic Filtering',
+    description: 'Filters the actuator signal for DualSense. Enabled by default.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsHapticsSpeaker',
+    label: 'DualSense Controller Speaker',
+    description: 'Routes supported game sounds to the controller speaker over USB.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsSpeakerGainDb',
+    label: 'Controller Speaker Volume',
+    description: 'Adjusts controller speaker output. Default is 0 dB.',
+    control: 'integer',
+    min: -24,
+    max: 24,
+    unit: 'dB',
+  },
+  {
+    key: 'dsPoliceRadio',
+    label: 'Police Radio on Controller Speaker',
+    description: 'Routes police radio chatter to the controller speaker over USB.',
+    control: 'toggle',
+  },
+  {
     key: 'ultrawide',
     label: 'Ultrawide',
     description: '',
@@ -492,7 +519,7 @@ export const graphicsTabFields: string[] = [
 ]
 
 /** Controller settings. */
-export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics', 'dsHapticsGainDb']
+export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics', 'dsHapticsGainDb', 'dsHapticsBand', 'dsHapticsSpeaker', 'dsSpeakerGainDb', 'dsPoliceRadio']
 
 /** Screen effects and camera settings. */
 export const postfxFields: string[] = [

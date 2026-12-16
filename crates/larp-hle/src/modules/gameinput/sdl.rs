@@ -183,6 +183,7 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_path: c"SDL_GetGamepadPath" => unsafe extern "C" fn(Gamepad) -> *const c_char,
     get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
@@ -398,6 +399,9 @@ struct Pad {
     name: String,
     raw: Raw,
     kind: c_int,
+    /// A wired DualSense's USB audio path is switched by its output report.
+    usb_dualsense: bool,
+    sent_audio_path: Option<playstation::AudioPath>,
     /// The speeds being held, and when they were last sent.
     rumble: Option<(Motors, Instant)>,
     sent_triggers: playstation::Triggers,
@@ -575,16 +579,28 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
+            // SAFETY: SDL owns the path string for this open gamepad.
+            let path = unsafe { text((self.api.get_gamepad_path)(gamepad)) };
             let is_playstation = is_playstation_name(&name);
-            tracing::info!(slot, is_playstation, "host pads: connected: {name}");
-            let raw = Raw::read(&self.api, gamepad);
             let kind = unsafe { (self.api.get_gamepad_type)(gamepad) };
+            let usb_dualsense =
+                kind == SDL_GAMEPAD_TYPE_PS5 && playstation::usb_dualsense_path(&path);
+            tracing::info!(
+                slot,
+                is_playstation,
+                usb_dualsense,
+                path,
+                "host pads: connected: {name}"
+            );
+            let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
                 raw,
                 kind,
+                usb_dualsense,
+                sent_audio_path: None,
                 rumble: None,
                 sent_triggers: playstation::Triggers {
                     left: [0xFF; 11],
@@ -686,51 +702,83 @@ impl Thread<'_> {
                 playstation::set_sdl_connected(open);
             }
         }
-        if self.effects_enabled {
-            let (triggers, lightbar) = if releasing {
-                (playstation::Triggers::default(), None)
-            } else {
-                (playstation::triggers(), playstation::lightbar())
+        let (triggers, lightbar) = if releasing || !self.effects_enabled {
+            (playstation::Triggers::default(), None)
+        } else {
+            (playstation::triggers(), playstation::lightbar())
+        };
+        for slot in 0..PADS {
+            let Some(pad) = self.pads[slot].as_mut().filter(|pad| pad.is_dualsense()) else {
+                continue;
             };
-            for slot in 0..PADS {
-                let Some(pad) = self.pads[slot].as_mut().filter(|pad| pad.is_dualsense()) else {
-                    continue;
-                };
-                let effect = if releasing {
-                    if pad.released {
-                        continue;
-                    }
-                    pad.released = true;
-                    playstation::sdl_release_effect(pad.sent_lightbar.is_some())
-                } else {
-                    let lightbar_changed = lightbar.is_some() && lightbar != pad.sent_lightbar;
-                    if triggers == pad.sent_triggers && !lightbar_changed {
-                        continue;
-                    }
-                    let outgoing =
-                        playstation::resolve_trigger_transition(pad.sent_triggers, triggers);
-                    pad.sent_triggers = triggers;
-                    pad.sent_lightbar = lightbar;
-                    playstation::sdl_effect(outgoing, lightbar)
-                };
-                if effect[..2] == [0, 0] {
+            let wanted_audio_path =
+                pad.usb_dualsense
+                    .then_some(if !releasing && super::haptics::speaker_live() {
+                        playstation::AudioPath::Speaker
+                    } else {
+                        playstation::AudioPath::Jack
+                    });
+            let audio_path_changed =
+                wanted_audio_path.is_some_and(|path| pad.sent_audio_path != Some(path));
+            let lightbar_changed = lightbar.is_some() && lightbar != pad.sent_lightbar;
+            if releasing {
+                if pad.released && !audio_path_changed {
                     continue;
                 }
-                let sent = unsafe {
-                    (self.api.send_gamepad_effect)(
-                        pad.gamepad,
-                        effect.as_ptr().cast(),
-                        effect.len() as c_int,
-                    )
-                };
-                if !sent && !self.effect_refused {
-                    self.effect_refused = true;
-                    tracing::warn!(
+                pad.released = true;
+            } else if triggers == pad.sent_triggers && !lightbar_changed && !audio_path_changed {
+                continue;
+            }
+            let outgoing = if releasing {
+                playstation::Triggers {
+                    left: playstation::effect_off(),
+                    right: playstation::effect_off(),
+                }
+            } else {
+                playstation::resolve_trigger_transition(pad.sent_triggers, triggers)
+            };
+            let mut effect = if releasing {
+                playstation::sdl_release_effect(pad.sent_lightbar.is_some())
+            } else {
+                pad.sent_triggers = triggers;
+                pad.sent_lightbar = lightbar;
+                playstation::sdl_effect(outgoing, lightbar)
+            };
+            if let Some(path) = wanted_audio_path {
+                playstation::with_sdl_audio_path(&mut effect, path);
+            }
+            if effect[..2] == [0, 0] {
+                continue;
+            }
+            let sent = unsafe {
+                (self.api.send_gamepad_effect)(
+                    pad.gamepad,
+                    effect.as_ptr().cast(),
+                    effect.len() as c_int,
+                )
+            };
+            if sent {
+                if audio_path_changed && let Some(path) = wanted_audio_path {
+                    pad.sent_audio_path = Some(path);
+                    tracing::info!(
                         slot,
-                        "host pads: SDL refused a DualSense effect, triggers and light bar may not respond: {}",
-                        self.api.error()
+                        speaker = path == playstation::AudioPath::Speaker,
+                        "PlayStation pad audio: SDL routed USB channels 1 and 2 to the {}",
+                        if path == playstation::AudioPath::Speaker {
+                            "speaker"
+                        } else {
+                            "headphone jack"
+                        }
                     );
                 }
+            }
+            if !sent && !self.effect_refused {
+                self.effect_refused = true;
+                tracing::warn!(
+                    slot,
+                    "host pads: SDL refused a DualSense effect or audio route, triggers, light bar and speaker may not respond: {}",
+                    self.api.error()
+                );
             }
         }
         if releasing {

@@ -95,6 +95,10 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
     "LARP_HAPTICS_GAIN_DB",
+    "LARP_HAPTICS_BAND",
+    "LARP_DS_SPEAKER",
+    "LARP_DS_SPEAKER_GAIN_DB",
+    "LARP_DS_POLICE_RADIO",
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_LIGHTBAR",
     "LARP_MIP_BIAS",
@@ -455,9 +459,26 @@ pub(super) fn build(
         child.env("LARP_DS_HAPTICS", "0");
     }
     if kind == Kind::Play {
+        child
+            .env(
+                "LARP_HAPTICS_GAIN_DB",
+                launch.ds_haptics_gain_db.to_string(),
+            )
+            .env(
+                "LARP_HAPTICS_BAND",
+                if launch.ds_haptics_band { "1" } else { "0" },
+            )
+            .env(
+                "LARP_DS_SPEAKER",
+                if launch.ds_haptics_speaker { "1" } else { "0" },
+            )
+            .env(
+                "LARP_DS_SPEAKER_GAIN_DB",
+                launch.ds_speaker_gain_db.to_string(),
+            );
         child.env(
-            "LARP_HAPTICS_GAIN_DB",
-            launch.ds_haptics_gain_db.to_string(),
+            "LARP_DS_POLICE_RADIO",
+            if launch.ds_police_radio { "1" } else { "0" },
         );
     }
     if matches!(

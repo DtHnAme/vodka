@@ -562,6 +562,10 @@ fn every_key_prepare_command_sets_is_managed() {
     launch.ds_input = PlayStationInput::Native;
     launch.ds_triggers = false;
     launch.ds_haptics = false;
+    launch.ds_haptics_band = false;
+    launch.ds_haptics_speaker = false;
+    launch.ds_speaker_gain_db = -6;
+    launch.ds_police_radio = false;
     launch.ds_trigger_strength = "weak".into();
     launch.ds_lightbar = "off".into();
     launch.mip_bias = Some(-0.5);
@@ -641,6 +645,10 @@ fn optional_overrides_preserve_auto_and_route_playstation_independently_of_effec
         for enabled in [true, false] {
             config.launch.ds_triggers = enabled;
             config.launch.ds_haptics = enabled;
+            config.launch.ds_haptics_band = enabled;
+            config.launch.ds_haptics_speaker = enabled;
+            config.launch.ds_speaker_gain_db = if enabled { 0 } else { -6 };
+            config.launch.ds_police_radio = enabled;
             config.launch.ds_trigger_strength = "weak".into();
             config.launch.ds_lightbar = "amber".into();
             let child = prepare_command(&config, &root, Kind::Play).unwrap();
@@ -655,6 +663,22 @@ fn optional_overrides_preserve_auto_and_route_playstation_independently_of_effec
             assert_eq!(
                 launch_env(&child, "LARP_HAPTICS_GAIN_DB"),
                 Some("20".into())
+            );
+            assert_eq!(
+                launch_env(&child, "LARP_HAPTICS_BAND"),
+                Some(if enabled { "1" } else { "0" }.into())
+            );
+            assert_eq!(
+                launch_env(&child, "LARP_DS_SPEAKER"),
+                Some(if enabled { "1" } else { "0" }.into())
+            );
+            assert_eq!(
+                launch_env(&child, "LARP_DS_SPEAKER_GAIN_DB"),
+                Some(if enabled { "0" } else { "-6" }.into())
+            );
+            assert_eq!(
+                launch_env(&child, "LARP_DS_POLICE_RADIO"),
+                Some(if enabled { "1" } else { "0" }.into())
             );
             for key in ["LARP_DS_TRIGGERS", "LARP_DS_HAPTICS"] {
                 assert_eq!(launch_env(&child, key), (!enabled).then(|| "0".into()));

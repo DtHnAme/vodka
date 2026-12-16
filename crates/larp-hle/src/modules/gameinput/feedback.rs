@@ -53,6 +53,7 @@ pub(crate) fn set_feedback_strength(strength: u32) {
             playstation::clear_triggers();
             haptics::clear_pending();
         }
+        haptics::feedback_changed();
         tracing::info!(
             strength,
             muted = !next.enabled(),

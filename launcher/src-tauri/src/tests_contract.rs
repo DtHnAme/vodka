@@ -12,9 +12,10 @@ pub(crate) fn start_fixture<T>(mut start: impl FnMut() -> std::io::Result<T>) ->
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         match start() {
-            Err(error) if cfg!(target_os = "linux")
-                && error.kind() == std::io::ErrorKind::ExecutableFileBusy
-                && std::time::Instant::now() < deadline =>
+            Err(error)
+                if cfg!(target_os = "linux")
+                    && error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -88,7 +89,10 @@ fn empty_config_has_the_windows_wire_defaults() {
             "allowTearing": true, "vsync": false, "asyncCompute": true,
             "weatherFix": false, "rainFix": false, "gpuCrashDiagnostics": false,
             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
-            "dsLightbar": "dynamic", "dsHaptics": true, "dsHapticsGainDb": 20, "dstorageCacheGb": null,
+            "dsLightbar": "dynamic", "dsHaptics": true, "dsHapticsGainDb": 20,
+            "dsHapticsBand": true, "dsHapticsSpeaker": true, "dsSpeakerGainDb": 0,
+            "dsPoliceRadio": true,
+            "dstorageCacheGb": null,
             "useMfgUnlocker": true, "mfgUnlocker": ""
         }
     }"#,

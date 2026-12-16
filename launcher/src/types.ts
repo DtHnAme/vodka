@@ -69,6 +69,10 @@ export interface LaunchOptions {
   dsLightbar: string
   dsHaptics: boolean
   dsHapticsGainDb: number
+  dsHapticsBand: boolean
+  dsHapticsSpeaker: boolean
+  dsSpeakerGainDb: number
+  dsPoliceRadio: boolean
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string

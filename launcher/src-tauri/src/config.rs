@@ -119,6 +119,10 @@ pub struct LaunchOptions {
     pub ds_lightbar: String,
     pub ds_haptics: bool,
     pub ds_haptics_gain_db: i32,
+    pub ds_haptics_band: bool,
+    pub ds_haptics_speaker: bool,
+    pub ds_speaker_gain_db: i32,
+    pub ds_police_radio: bool,
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
@@ -160,6 +164,10 @@ impl Default for LaunchOptions {
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
             ds_haptics_gain_db: 20,
+            ds_haptics_band: true,
+            ds_haptics_speaker: true,
+            ds_speaker_gain_db: 0,
+            ds_police_radio: true,
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
@@ -355,6 +363,10 @@ impl Config {
         ensure!(
             (-24..=24).contains(&options.ds_haptics_gain_db),
             "DualSense vibration strength must be between -24 and +24 dB"
+        );
+        ensure!(
+            (-24..=24).contains(&options.ds_speaker_gain_db),
+            "DualSense speaker volume must be between -24 and +24 dB"
         );
         ensure!(
             matches!(options.prepare_mode.as_str(), "full" | "balanced" | "fast"),
@@ -579,6 +591,10 @@ mod tests {
         let mut config = Config::default();
         assert!(config.launch.ds_haptics);
         assert_eq!(config.launch.ds_haptics_gain_db, 20);
+        assert!(config.launch.ds_haptics_band);
+        assert!(config.launch.ds_haptics_speaker);
+        assert_eq!(config.launch.ds_speaker_gain_db, 0);
+        assert!(config.launch.ds_police_radio);
         config.launch.ds_triggers = false;
         config.launch.ds_haptics = false;
         config.launch.ds_trigger_strength = "weak".into();
@@ -597,10 +613,18 @@ mod tests {
     fn dualsense_haptics_gain_is_bounded_and_defaults_for_old_configs() {
         let old: Config = serde_json::from_str(r#"{"launch":{"dsHaptics":true}}"#).unwrap();
         assert_eq!(old.launch.ds_haptics_gain_db, 20);
+        assert!(old.launch.ds_haptics_band);
+        assert!(old.launch.ds_haptics_speaker);
+        assert_eq!(old.launch.ds_speaker_gain_db, 0);
+        assert!(old.launch.ds_police_radio);
         let mut config = Config::default();
         config.launch.ds_haptics_gain_db = 25;
         assert!(config.validate().is_err());
         config.launch.ds_haptics_gain_db = -24;
+        assert!(config.validate().is_ok());
+        config.launch.ds_speaker_gain_db = 25;
+        assert!(config.validate().is_err());
+        config.launch.ds_speaker_gain_db = -24;
         assert!(config.validate().is_ok());
     }
 

@@ -64,6 +64,10 @@ fn play() -> Env {
     env.extend([
         ("LARP_DS_TRIGGER_STRENGTH", "strong"),
         ("LARP_HAPTICS_GAIN_DB", "20"),
+        ("LARP_HAPTICS_BAND", "1"),
+        ("LARP_DS_SPEAKER", "1"),
+        ("LARP_DS_SPEAKER_GAIN_DB", "0"),
+        ("LARP_DS_POLICE_RADIO", "1"),
         ("LARP_LAZY_PIPELINES", "0"),
         ("LARP_MNK_BINDINGS", "@/game $ 雪/bindings.ini"),
         ("LARP_OVERLAY_THEME", "ember"),
@@ -163,6 +167,10 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         ds_trigger_strength: "weak".into(),
         ds_lightbar: "amber".into(),
         ds_haptics: false,
+        ds_haptics_band: false,
+        ds_haptics_speaker: false,
+        ds_speaker_gain_db: -6,
+        ds_police_radio: false,
         dstorage_cache_gb: Some(0),
         ..Default::default()
     };
@@ -223,6 +231,10 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         ("LARP_DSTORAGE_CACHE_GB", "0"),
         ("LARP_DS_HAPTICS", "0"),
         ("LARP_HAPTICS_GAIN_DB", "20"),
+        ("LARP_HAPTICS_BAND", "0"),
+        ("LARP_DS_SPEAKER", "0"),
+        ("LARP_DS_SPEAKER_GAIN_DB", "-6"),
+        ("LARP_DS_POLICE_RADIO", "0"),
         ("LARP_DS_LIGHTBAR", "amber"),
         ("LARP_DS_TRIGGERS", "0"),
         ("LARP_DS_TRIGGER_STRENGTH", "weak"),
@@ -463,7 +475,7 @@ const MANAGED: &str = "
     STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
     DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
-    WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS HAPTICS_GAIN_DB DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
+    WEATHER_FIX RAIN_FIX DS_TRIGGERS DS_HAPTICS HAPTICS_GAIN_DB HAPTICS_BAND DS_SPEAKER DS_SPEAKER_GAIN_DB DS_POLICE_RADIO DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
     KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR FRAME_RATE UPSCALER
     UPSCALER_SCALE SHARPENING SHARPENER RR FRAME_GENERATION FRAME_GENERATOR REFLEX
     FRAME_WARP_MAX_DEG TEXTURE_DETAIL DEPTH_OF_FIELD FIRST_PERSON VIGNETTE AIM_VIGNETTE DARK_EDGES
